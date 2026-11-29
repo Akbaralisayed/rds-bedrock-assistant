@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded AWS docs (re-create with download_docs.py)
+kb_docs/
+docs/
+
+# Local config / anything that may contain account details
+.env
+kb-*.json
+*.pem
+*.key
+
+# OS
+.DS_Store

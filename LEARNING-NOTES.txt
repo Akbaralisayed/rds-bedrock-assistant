@@ -1,0 +1,612 @@
+NOTE: Ye step-by-step learning journal hai. Repo mein downloaded docs ka folder
+"kb_docs/" hai (journal mein "docs/" likha hai), KB_ID ab environment variable se aata hai,
+aur CLI steps ab scripts/ folder mein ready hain.
+
+====================================================================================
+  RDS TROUBLESHOOTING ASSISTANT  -  Amazon Bedrock seekhne ka hands-on project
+  (Project notes: kya banaya, kaise banaya, kya result aaya)
+====================================================================================
+
+Region       : us-east-1 (N. Virginia)
+Account      : Personal learning AWS account  (account ID yahan <ACCOUNT_ID> likha hai)
+Folder       : rds-bedrock-assistant/
+Status       : Step 0 se Step 6 complete. Step 7 (Tools) agla step hai.
+
+Note: Is file mein koi password, secret ya ARN nahi hai. Jahan zaroorat hai wahan
+<CLUSTER_ARN>, <SECRET_ARN>, <ACCOUNT_ID> jaise placeholder likhe hain.
+
+
+====================================================================================
+  1. PROJECT KYA HAI (EKDUM SIMPLE)
+====================================================================================
+
+Ek chatbot (ChatGPT jaisa) jo sirf AWS RDS ke sawalon ka jawab deta hai.
+
+  Aap poochte ho : "What is ReplicaLag metric?"
+  Bot karta hai  : AWS ke RDS docs mein dhoondhta hai, related paragraph padhta hai,
+                   un paragraphs ke basis par jawab deta hai, aur neeche source
+                   link dikhata hai.
+
+Iska fayda: model apne mann se (yaad se) nahi bolta, docs padh kar bolta hai.
+Is tareeke ko RAG (Retrieval Augmented Generation) kehte hain.
+
+Library wala example (har part kya kaam karta hai):
+
+  +---------------------+----------------------------+------------------------------+
+  | Library mein        | Kaam                       | AWS / project mein           |
+  +---------------------+----------------------------+------------------------------+
+  | Helper ka dimaag    | Baat samajhna, jawab dena  | Bedrock: Claude Haiku 4.5    |
+  | Kitaabein           | Jaankari                   | AWS RDS public docs (.txt)   |
+  | Almari              | Kitaabein rakhna           | S3 bucket (<your-bucket>)   |
+  | Index cards         | Kaunsi baat kahan likhi hai| Aurora PostgreSQL + pgvector |
+  | Librarian           | Index se sahi page nikaale | Bedrock Knowledge Base       |
+  | Counter             | Jahan sawal poochte ho     | Streamlit app (localhost)    |
+  | Helper ke haath     | Khud jaake check karna     | Tools (Step 7, abhi baaki)   |
+  | Guard               | Galat cheez rokna          | Guardrails (Step 8, baaki)   |
+  +---------------------+----------------------------+------------------------------+
+
+
+====================================================================================
+  2. FLOW DIAGRAM
+====================================================================================
+
+Image version bhi hai: assets/flow-diagram.png / .svg
+
+------------------------------------------------------------------
+ PART 1: EK BAAR KA SETUP (docs ko search karne layak banana)
+------------------------------------------------------------------
+
+  docs.aws.amazon.com (RDS public pages)
+          |
+          |  python download_docs.py   (HTML -> saaf text + metadata file)
+          v
+  +-------------------------+
+  | Local folder: docs/     |   rds-read-replicas.txt
+  |  general/ postgres/     |   rds-read-replicas.txt.metadata.json
+  |  mysql/                 |   ( engine=all, topic=replication, source_url=... )
+  +-----------+-------------+
+              |  aws s3 sync docs/ s3://<your-bucket>/
+              v
+  +-------------------------+
+  | S3 bucket: <your-bucket>|  (private, encrypted)
+  +-----------+-------------+
+              |  Ingestion job (Sync)
+              v
+  +---------------------------+        +-------------------------------+
+  | Bedrock Knowledge Base    | -----> | Titan Text Embeddings V2      |
+  | - docs ko 300 token ke    | <----- | har chunk -> 1024 numbers     |
+  |   chunks mein todta hai   |        | (vector = text ka "matlab")   |
+  | - 20% overlap             |        +-------------------------------+
+  +-----------+---------------+
+              |  RDS Data API (bedrock_user ke secret se login)
+              v
+  +-----------------------------------------------+
+  | Aurora PostgreSQL Serverless v2 (0-2 ACU)     |
+  | table: bedrock_integration.bedrock_kb         |
+  |   id | embedding vector(1024) | chunks |      |
+  |   metadata | custom_metadata (engine, topic)  |
+  | index: HNSW (vector), GIN (text), GIN (meta)  |
+  +-----------------------------------------------+
+
+------------------------------------------------------------------
+ PART 2: HAR SAWAL PAR (chat app chalate waqt)
+------------------------------------------------------------------
+
+  User (browser: http://localhost:8501)
+     |  "What is ReplicaLag metric?"   + sidebar se Engine (All/PostgreSQL/MySQL)
+     v
+  +-------------------+
+  | app.py (Streamlit)|  screen, chat history (st.session_state)
+  +---------+---------+
+            v
+  +--------------------------+
+  | bedrock_chat.py          |
+  |  1. retrieve_docs()  ----+-----> kb.py --> Bedrock Retrieve API
+  |                          |                  --> Aurora pgvector
+  |                          | <----- top 5 chunks + score + source_url
+  |  2. chunks + sawal ko    |
+  |     prompt mein jodna    |       <documents><doc id='1'>...</doc></documents>
+  |  3. converse_stream() ---+-----> Claude Haiku 4.5 (Bedrock)
+  |                          | <----- jawab tukdon mein (streaming)
+  +---------+----------------+
+            v
+  Screen par: jawab (typing jaisa) + tokens/time + "Sources" box (title, score, link)
+
+------------------------------------------------------------------
+ PART 3: AAGE JUDNA HAI (Step 7 se 10)
+------------------------------------------------------------------
+
+  Claude --(tool_use)--> tools.py --> RDS DescribeDBInstances / CloudWatch CPU
+         <--(toolResult)--
+  Guardrails (PII mask, off-topic block), Evaluation (20 sawal), Monitoring, Cleanup
+
+
+====================================================================================
+  3. FOLDER STRUCTURE (abhi ka)
+====================================================================================
+
+  rds-assistant/
+  |-- .venv/                  Python 3.12 virtual environment
+  |-- hello_bedrock.py        Step 1: pehli Bedrock call
+  |-- bedrock_chat.py         Bedrock + RAG logic (Step 6 version)
+  |-- app.py                  Streamlit chat screen (Step 6 version)
+  |-- download_docs.py        Step 4: docs download + metadata
+  |-- kb.py                   Step 6: Knowledge Base se retrieve
+  |-- test_kb.py              Step 6: retrieve ka test
+  |-- docs/general|postgres|mysql/   downloaded .txt + .metadata.json
+  |-- flow-diagram.png/.svg   diagram
+  |-- kb-*.json               Step 6 CLI ki temporary files (inme ARNs hain,
+  |                           share mat karna; delete kar sakte ho)
+  |-- PROJECT-NOTES.txt       ye file
+
+
+====================================================================================
+  4. STEP BY STEP: KYA KIYA, COMMAND, AUR RESULT
+====================================================================================
+
+------------------------------------------------------------------
+ STEP 0: Mac setup
+------------------------------------------------------------------
+Kya kiya: Python 3.12, virtual env, libraries, Bedrock model access check.
+
+  brew install python@3.12
+  cd mkdir -p rds-bedrock-assistant && cd rds-bedrock-assistant
+  python3.12 -m venv .venv
+  source .venv/bin/activate          # har naye terminal mein dobara chalana hai
+  pip install --upgrade pip
+  pip install boto3 streamlit
+
+Check commands:
+  python --version
+  pip show boto3 streamlit | grep -E "Name|Version"
+  aws bedrock list-foundation-models --region us-east-1 --by-provider anthropic \
+    --query "modelSummaries[].modelId" --output table
+
+RESULT:
+  Python 3.12.16, boto3 1.44.10, streamlit 1.67.0
+  Anthropic ke models list hue (claude-haiku-4-5, sonnet-4-5, opus ... )
+  => Account mein Bedrock access hai.
+
+Seekh:
+  - venv = project ka alag Python dabba, libraries mix nahi hoti.
+  - Budget alert ($15) lagana chahiye, taaki galti se resource chalu rahe to email aaye.
+
+------------------------------------------------------------------
+ STEP 1: Python se pehli Bedrock call (hello_bedrock.py)
+------------------------------------------------------------------
+Kya kiya: Converse API se Claude ko ek sawal bheja.
+
+Model ID nikaalna (naye Claude models "inference profile" se call hote hain, aage "us."):
+  aws bedrock list-inference-profiles --region us-east-1 \
+    --query "inferenceProfileSummaries[?contains(inferenceProfileId,'haiku-4-5')].inferenceProfileId" \
+    --output text
+  => us.anthropic.claude-haiku-4-5-20251001-v1:0
+
+Core code:
+  client = boto3.client("bedrock-runtime", region_name="us-east-1")
+  response = client.converse(
+      modelId="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      system=[{"text": "You are an AWS RDS expert. Answer simply in 3-4 lines."}],
+      messages=[{"role": "user", "content": [{"text": "What is Amazon RDS Multi-AZ?"}]}],
+      inferenceConfig={"maxTokens": 300, "temperature": 0.3},
+  )
+  answer = response["output"]["message"]["content"][0]["text"]
+  response["usage"]  -> inputTokens / outputTokens   (bill isi se banta hai)
+  response["metrics"]["latencyMs"]
+
+Run:  python hello_bedrock.py
+RESULT: Jawab aaya, tokens aur time print hue.
+
+Seekh:
+  - bedrock-runtime = model call karne wali service; bedrock = management (list etc.)
+  - system prompt = model ka role/rules
+  - temperature: 0 = same jawab har baar, 1 = creative/alag
+  - maxTokens chhota karo to jawab kat jaata hai, stopReason = "max_tokens"
+  - Token: ~4 English characters; 1000 tokens ~ 750 words
+
+------------------------------------------------------------------
+ STEP 2: Streamlit chat screen
+------------------------------------------------------------------
+Kya kiya: bedrock_chat.py (ask_bedrock function) + app.py (chat UI).
+
+Run:  streamlit run app.py --server.address localhost
+      (--server.address localhost: app sirf apne Mac par khule, Wi-Fi par
+       koi aur aapke AWS paise se Claude use na kar sake)
+
+Memory test:
+  1) "My database name is orders-prod-db and engine is PostgreSQL 15."
+  2) "What is my database name?"
+
+RESULT: Bot ne naam NAHI bataya.
+Kyun: Bedrock model stateless hai. Har call nayi call hai. Hum sirf naya sawal
+bhej rahe the, purani chat nahi.
+
+Seekh:
+  - Streamlit har click par poori file dobara chalata hai, isliye messages
+    st.session_state mein rakhte hain.
+
+------------------------------------------------------------------
+ STEP 3: Memory (chat history) + Streaming
+------------------------------------------------------------------
+Kya kiya:
+  - Har sawal ke saath aakhri 10 messages (MAX_HISTORY = 10) Bedrock ko bheje.
+  - converse() ki jagah converse_stream() -> jawab typing jaisa.
+
+Core idea:
+  history[-MAX_HISTORY:]   -> sirf aakhri 10 messages
+  pehla message hamesha "user" ka hona chahiye (Bedrock ka rule)
+  for event in response["stream"]:
+      contentBlockDelta -> text ka tukda (yield)
+      messageStop       -> stopReason
+      metadata          -> tokens, latency
+
+RESULT: Ab bot ne database ka naam yaad rakha.
+Seekh:
+  - Model ki apni memory nahi hoti; app har baar purani chat dobara bhejta hai.
+  - Isliye har naye sawal par input tokens badhte jaate hain (cost badhti hai).
+  - MAX_HISTORY chhota (2) karne par purani baat bhool jaata hai.
+
+------------------------------------------------------------------
+ STEP 4: Docs download karke S3 mein daalna
+------------------------------------------------------------------
+Kya kiya: download_docs.py script se AWS RDS ke 7 public pages download kiye,
+HTML se menu/footer hata kar saaf text banaya, har doc ke saath metadata file banayi.
+
+  pip install requests beautifulsoup4
+  python download_docs.py
+
+Har doc ke saath metadata file (naam = doc ka naam + ".metadata.json"):
+  docs/general/rds-read-replicas.txt.metadata.json
+  {
+    "metadataAttributes": {
+      "engine": "all",            <- postgres / mysql / all  (filter ke liye)
+      "topic": "replication",
+      "source_url": "https://docs.aws.amazon.com/...",
+      "title": "..."
+    }
+  }
+
+Docs:
+  general : rds-multi-az, rds-read-replicas, rds-best-practices,
+            rds-troubleshooting, rds-performance-insights   (engine=all)
+  postgres: rds-postgres-overview                            (engine=postgres)
+  mysql   : rds-mysql-overview                               (engine=mysql)
+
+S3 upload:
+  aws s3 mb s3://<your-bucket> --region us-east-1
+  aws s3api get-public-access-block --bucket <your-bucket>   # chaaron true
+  aws s3 sync docs/ s3://<your-bucket>/
+  aws s3 ls s3://<your-bucket>/ --recursive --human-readable --summarize
+
+RESULT: Step 4 successful, docs + metadata S3 mein.
+Seekh:
+  - "Garbage in, garbage out": bot utna hi achha jitna data.
+  - Sirf public AWS docs use kiye. Customer case data / internal wiki NAHI.
+  - Claude khud internet nahi padh sakta; koi aur cheez (script / Web Crawler /
+    tool) page laakar deti hai.
+
+------------------------------------------------------------------
+ STEP 5: Aurora PostgreSQL + pgvector (vector database)
+------------------------------------------------------------------
+Kya kiya: Aurora Serverless v2 cluster CLI se banaya, pgvector table banayi,
+Bedrock ke liye alag user (least privilege).
+
+5a. Engine version jo 0 ACU (auto-pause) support kare:
+  aws rds describe-db-engine-versions --region us-east-1 --engine aurora-postgresql \
+    --query "DBEngineVersions[?starts_with(EngineVersion,'16') || starts_with(EngineVersion,'17')].[EngineVersion, ServerlessV2FeaturesSupport.MinCapacity]" \
+    --output table
+
+5b. Cluster + instance (password history mein na jaaye isliye read -s):
+  REGION=us-east-1; CLUSTER=rds-assistant-kb; VERSION=<version>
+  read -s "MASTER_PW?Master password paste kariye: "; echo
+
+  aws rds create-db-cluster --region $REGION \
+    --db-cluster-identifier $CLUSTER --engine aurora-postgresql --engine-version $VERSION \
+    --master-username postgres --master-user-password "$MASTER_PW" \
+    --serverless-v2-scaling-configuration MinCapacity=0,MaxCapacity=2,SecondsUntilAutoPause=300 \
+    --enable-http-endpoint --storage-encrypted --backup-retention-period 1 \
+    --tags Key=project,Value=rds-assistant
+
+  aws rds create-db-instance --region $REGION \
+    --db-instance-identifier ${CLUSTER}-instance-1 --db-cluster-identifier $CLUSTER \
+    --engine aurora-postgresql --db-instance-class db.serverless --no-publicly-accessible \
+    --tags Key=project,Value=rds-assistant
+
+  unset MASTER_PW
+  aws rds wait db-cluster-available  --region $REGION --db-cluster-identifier $CLUSTER
+  aws rds wait db-instance-available --region $REGION --db-instance-identifier ${CLUSTER}-instance-1
+
+  Important options:
+    MinCapacity=0            -> auto-pause (5 min idle par compute charge band)
+    MaxCapacity=2            -> bill limit
+    --enable-http-endpoint   -> RDS Data API ON (Bedrock isi se DB se baat karta hai)
+    --no-publicly-accessible -> DB internet par khula nahi
+
+5c. bedrock_user ka secret (Secrets Manager):
+  Bedrock Knowledge Base mein password ka box nahi hota, sirf Secret ARN maangta hai.
+  Secret name: rds-assistant-kb-bedrock-user  (username bedrock_user)
+  Master user ka password self-managed rakha.
+
+5d. SQL (Query Editor se, master user):
+  CREATE EXTENSION IF NOT EXISTS vector;
+  CREATE SCHEMA bedrock_integration;
+  CREATE ROLE bedrock_user WITH LOGIN PASSWORD '<secret wala password>';
+  GRANT USAGE ON SCHEMA bedrock_integration TO bedrock_user;
+
+  CREATE TABLE bedrock_integration.bedrock_kb (
+      id              uuid PRIMARY KEY,
+      embedding       vector(1024),      -- Titan v2 = 1024 numbers
+      chunks          text,
+      metadata        json,
+      custom_metadata jsonb               -- engine/topic/source_url (filter)
+  );
+  GRANT SELECT, INSERT, UPDATE, DELETE ON bedrock_integration.bedrock_kb TO bedrock_user;
+
+  CREATE INDEX ON bedrock_integration.bedrock_kb USING hnsw (embedding vector_cosine_ops);
+  CREATE INDEX ON bedrock_integration.bedrock_kb USING gin (to_tsvector('simple', chunks));
+  CREATE INDEX ON bedrock_integration.bedrock_kb USING gin (custom_metadata);
+
+5e. Vector distance experiment (3 number ke vectors):
+  "CPU zyada hai" ke paas: "RDS CPU high", "Database processor busy"
+  Door: "Pizza recipe"
+  Operator <=> = cosine distance (0 = same matlab)
+
+Seekh:
+  - Vector = text ka matlab numbers mein. Milta-julta matlab = paas-paas vectors.
+  - HNSW = vectors ka index (jaise B-tree), fast approximate search.
+  - GIN on text = keyword search (exact error code). Dono milake = hybrid search.
+  - Alag bedrock_user = least privilege.
+
+------------------------------------------------------------------
+ STEP 6: Bedrock Knowledge Base (CLI se)
+------------------------------------------------------------------
+Kya kiya: IAM role, Knowledge Base, S3 data source, Sync (ingestion job).
+
+6a. Variables:
+  REGION=us-east-1
+  ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+  BUCKET=<your-bucket>
+  KB_NAME=rds-assistant-kb
+  ROLE_NAME=AmazonBedrockExecutionRoleForKB-rds-assistant
+  CLUSTER_ARN=$(aws rds describe-db-clusters --region $REGION --db-cluster-identifier rds-assistant-kb \
+    --query "DBClusters[0].DBClusterArn" --output text)
+  SECRET_ARN=$(aws secretsmanager describe-secret --region $REGION \
+    --secret-id rds-assistant-kb-bedrock-user --query ARN --output text)
+  EMBED_ARN=arn:aws:bedrock:$REGION::foundation-model/amazon.titan-embed-text-v2:0
+
+6b. IAM role (Knowledge Base ke liye):
+  Trust policy  : sirf bedrock.amazonaws.com, sirf apne account ke knowledge-base/*
+                  (aws:SourceAccount + aws:SourceArn condition = confused deputy se bachav)
+  Permissions   : bedrock:InvokeModel (sirf Titan v2)
+                  s3:ListBucket, s3:GetObject (sirf <your-bucket>)
+                  rds:DescribeDBClusters, rds-data:ExecuteStatement/BatchExecuteStatement
+                  (sirf ye cluster)
+                  secretsmanager:GetSecretValue (sirf bedrock_user secret)
+
+  aws iam create-role --role-name $ROLE_NAME --assume-role-policy-document file://kb-trust.json
+  aws iam put-role-policy --role-name $ROLE_NAME --policy-name kb-access \
+    --policy-document file://kb-permissions.json
+  ROLE_ARN=$(aws iam get-role --role-name $ROLE_NAME --query Role.Arn --output text)
+  sleep 15      # naya role propagate hone ka time
+
+6c. Knowledge Base:
+  kb-config.json : type VECTOR, Titan v2, dimensions 1024, FLOAT32
+  kb-storage.json: type RDS, cluster ARN, secret ARN, database postgres,
+                   table bedrock_integration.bedrock_kb,
+                   fieldMapping: id / embedding / chunks / metadata / custom_metadata
+
+  KB_ID=$(aws bedrock-agent create-knowledge-base --region $REGION \
+    --name $KB_NAME --role-arn $ROLE_ARN \
+    --knowledge-base-configuration file://kb-config.json \
+    --storage-configuration file://kb-storage.json \
+    --query "knowledgeBase.knowledgeBaseId" --output text)
+
+  PROBLEM AAYA:
+    ValidationException ... The Aurora DB instance ... is resuming after being
+    auto-paused. Please wait a few seconds and try again.
+  WAJAH: Aurora auto-pause (0 ACU) mein so raha tha. Bedrock ki pehli request ne
+         use jagaya, lekin jaagne (~15-30 sec) tak wait nahi kiya. KB bana hi nahi.
+  FIX: Pehle Aurora ko jagaya, phir command dobara chalaya:
+
+    until aws rds-data execute-statement --region $REGION \
+      --resource-arn $CLUSTER_ARN --secret-arn $SECRET_ARN \
+      --database postgres --sql "SELECT 1" > /dev/null 2>&1
+    do echo "Aurora jaag raha hai, 10 sec ruko..."; sleep 10; done
+
+  RESULT: Knowledge Base status = ACTIVE   (KB ID: 10 characters, kb.py mein daali)
+  Seekh: Auto-pause se paisa bachta hai, lekin pehli request par "cold start" delay.
+
+6d. Data source (S3 + chunking):
+  DS_ID=$(aws bedrock-agent create-data-source --region $REGION --knowledge-base-id $KB_ID \
+    --name rds-docs-s3 \
+    --data-source-configuration "{\"type\":\"S3\",\"s3Configuration\":{\"bucketArn\":\"arn:aws:s3:::$BUCKET\"}}" \
+    --vector-ingestion-configuration '{"chunkingConfiguration":{"chunkingStrategy":"FIXED_SIZE","fixedSizeChunkingConfiguration":{"maxTokens":300,"overlapPercentage":20}}}' \
+    --query "dataSource.dataSourceId" --output text)
+
+6e. Sync (ingestion job) - pehle Aurora jagaya (upar wala loop):
+  JOB_ID=$(aws bedrock-agent start-ingestion-job --region $REGION \
+    --knowledge-base-id $KB_ID --data-source-id $DS_ID \
+    --query "ingestionJob.ingestionJobId" --output text)
+
+  aws bedrock-agent get-ingestion-job --region $REGION \
+    --knowledge-base-id $KB_ID --data-source-id $DS_ID --ingestion-job-id $JOB_ID \
+    --query "ingestionJob.{Status:status,Stats:statistics,Failures:failureReasons}" --output json
+
+6f. Aurora mein check:
+  aws rds-data execute-statement --region $REGION \
+    --resource-arn $CLUSTER_ARN --secret-arn $SECRET_ARN --database postgres \
+    --sql "SELECT custom_metadata->>'engine' AS engine, count(*) AS chunks FROM bedrock_integration.bedrock_kb GROUP BY 1" \
+    --query "records" --output json
+
+  RESULT:
+    +----------+--------+
+    | engine   | chunks |
+    +----------+--------+
+    | all      |   78   |
+    | postgres |    4   |
+    | mysql    |    3   |
+    +----------+--------+   total 85 chunks
+
+  Observation: postgres/mysql ke chunks bahut kam, kyunki overview pages mein
+  zyadatar links hain, asli content kam.
+
+6g. Python se retrieve (kb.py + test_kb.py):
+  agent_rt = boto3.client("bedrock-agent-runtime", region_name="us-east-1")
+  agent_rt.retrieve(
+      knowledgeBaseId=KB_ID,
+      retrievalQuery={"text": question},
+      retrievalConfiguration={"vectorSearchConfiguration": {
+          "numberOfResults": 5,
+          "filter": {"in": {"key": "engine", "value": [engine, "all"]}}   # optional
+      }},
+  )
+
+  python test_kb.py     (sawal: "What causes high replica lag?")
+
+  PEHLI BAAR ERROR:
+    ValidationException ... Value 'YAHAN_APNA_KB_ID' at 'knowledgeBaseId' failed ...
+  WAJAH: kb.py mein placeholder replace nahi kiya tha.
+  FIX:
+    KB_ID=$(aws bedrock-agent list-knowledge-bases --region us-east-1 \
+      --query "knowledgeBaseSummaries[?name=='rds-assistant-kb'].knowledgeBaseId" --output text)
+    sed -i '' "s/YAHAN_APNA_KB_ID/$KB_ID/" kb.py
+
+  RESULT (score | engine | doc):
+    ===== Filter: None =====
+    0.636 | all | Troubleshooting for Amazon RDS
+    0.581 | all | Troubleshooting for Amazon RDS
+    0.425 | all | Troubleshooting for Amazon RDS
+    0.411 | all | Troubleshooting for Amazon RDS
+    0.355 | all | Troubleshooting for Amazon RDS
+    ===== Filter: postgres =====
+    (bilkul same 5 results)
+
+  Observation / seekh:
+    - Search kaam kar raha hai. Score zyada = zyada related.
+    - Saare results Troubleshooting doc se, aur zyadatar MySQL replication ki baat
+      (Seconds_Behind_Master, InnoDB).
+    - Postgres filter ne sahi kaam kiya (mysql tag wala koi doc nahi aaya), lekin
+      postgres ke 4 chunks mein replica lag ki baat hi nahi thi, aur "all" tag wale
+      Troubleshooting doc ke andar MySQL sections bhi hain. Label poore doc par lagta
+      hai, har section par nahi.
+    - Text mein extra tabs/spaces the (HTML se). Tokens bekaar kharch hote hain.
+    - Sudhaar (optional, abhi skip kiya): PostgreSQL/MySQL ke read replica aur
+      autovacuum pages jodna, whitespace saaf karna, phir dobara Sync.
+
+6h. Chat app + Knowledge Base (RAG) - bedrock_chat.py + app.py
+  Flow:
+    1. question = aakhri user message
+    2. docs = retrieve_docs(question, engine)        (top 5 chunks)
+    3. chunks ko <documents><doc id='1' title='...'>...</doc></documents> mein
+       daal kar sawal ke saath Claude ko bheja (sirf aakhri sawal ke saath,
+       history mein save nahi - warna tokens bahut badhte)
+    4. converse_stream() se jawab, temperature 0.2
+  System prompt ke rules:
+    - RDS facts sirf <documents> se
+    - Docs mein na ho to: "Docs mein iska jawab nahi mila." (guess nahi)
+    - Chat ki purani baat (jaise DB naam) history se
+    - Aakhir mein "Sources: [1], [3]"
+  UI: sidebar mein Engine dropdown, har jawab ke neeche "Sources" box
+      (title, score, link)
+
+  Run:  streamlit run app.py --server.address localhost
+
+  Test:
+    "What is ReplicaLag metric?"            -> jawab + Sources dikhe
+    "How do I fix ORA-00700 on RDS Oracle?" -> Oracle docs nahi hain, bot ko
+                                                mana karna chahiye
+  RESULT: App sahi chala, Sources dikhe.  (Step 6 complete)
+
+
+====================================================================================
+  5. PROBLEMS JO AAYE AUR UNKA FIX (quick table)
+====================================================================================
+
+  +---------------------------------------------+-----------------------------------+
+  | Problem                                     | Fix                               |
+  +---------------------------------------------+-----------------------------------+
+  | Bot ko pichla sawal yaad nahi (Step 2)      | History bhejna (Step 3)           |
+  | CreateKnowledgeBase: Aurora "resuming after | Data API se SELECT 1 loop, phir   |
+  | being auto-paused"                          | command dobara                    |
+  | Retrieve: 'YAHAN_APNA_KB_ID' invalid        | kb.py mein asli KB ID (sed)       |
+  | Naye terminal mein variables gayab          | 6a wale variables dobara set      |
+  | Filter lagane par bhi same results          | Data problem: engine-specific     |
+  |                                             | docs kam; aur docs jodne honge    |
+  | heredoc (cat <<EOF) mein $ badal jaata      | cat <<'EOF' (quotes) use karo     |
+  +---------------------------------------------+-----------------------------------+
+
+
+====================================================================================
+  6. COST (abhi tak)
+====================================================================================
+
+  Bedrock Claude Haiku 4.5 : ~$1 / 1M input tokens, ~$5 / 1M output tokens
+                             (saare tests milake kuch cents)
+  Titan Embeddings V2      : ~$0.02 / 1M tokens (85 chunks = 1 cent se kam)
+  Knowledge Base           : apna koi charge nahi
+  Aurora Serverless v2     : chalte waqt ~$0.12/ACU-hour; auto-pause mein compute $0
+  S3                       : 1 cent se kam / mahina
+  Secrets Manager          : ~$0.40 / secret / mahina
+  Streamlit app            : Mac par chalta hai, AWS charge nahi
+
+  Dhyan: MinCapacity kabhi 0.5 kiya to kaam ke baad wapas 0 karna, warna ~$45/mahina.
+
+
+====================================================================================
+  7. KEY CONCEPTS (ek line mein)
+====================================================================================
+
+  Token          : model ka text unit (~4 English characters)
+  Converse API   : Bedrock ke kisi bhi model se baat karne ka common API
+  System prompt  : model ka role aur rules
+  Temperature    : creativity (0 = fixed, 1 = creative)
+  Stateless      : model ko pichli call yaad nahi; app history bhejta hai
+  Streaming      : jawab tukdon mein, pehla word jaldi dikhta hai
+  Embedding      : text -> numbers (matlab), Titan v2 = 1024 numbers
+  Vector DB      : embeddings save + "sabse paas wale" dhoondhna (pgvector)
+  Cosine distance: do vectors kitne alag (<=>), 0 = same
+  HNSW           : vector search ka fast index
+  Chunking       : doc ko chhote tukdon mein todna (300 tokens, 20% overlap)
+  Metadata filter: engine=postgres jaise label se search limit karna
+  RAG            : pehle docs dhoondo, phir unhi ko padh kar jawab do
+  Knowledge Base : Bedrock ka managed RAG (chunk + embed + store + retrieve)
+  Data API       : HTTP se SQL chalana, bina DB connection/VPC ke
+  Least privilege: har cheez ko sirf utni permission jitni zaroori
+
+
+====================================================================================
+  8. AAGE KE STEPS
+====================================================================================
+
+  Step 7 : Tools / Agent loop  - Claude khud instance status (DescribeDBInstances)
+           aur CPU (CloudWatch) check kare. tools.py + toolConfig + tool_use loop.
+  Step 8 : Guardrails          - PII mask, off-topic sawal block, grounding check
+  Step 9 : Evaluation          - 20-30 sawal + expected answer, score napna;
+           follow-up sawal ke liye query rewriting
+  Step 10: Monitoring + Cleanup - invocation logging, cost per sawal; sab delete
+
+
+====================================================================================
+  9. CLEANUP (project khatam hone par, abhi nahi)
+====================================================================================
+
+  REGION=us-east-1
+  KB_ID=<kb id>; DS_ID=<data source id>
+  ROLE_NAME=AmazonBedrockExecutionRoleForKB-rds-assistant
+
+  aws bedrock-agent delete-data-source --region $REGION --knowledge-base-id $KB_ID --data-source-id $DS_ID
+  aws bedrock-agent delete-knowledge-base --region $REGION --knowledge-base-id $KB_ID
+  aws iam delete-role-policy --role-name $ROLE_NAME --policy-name kb-access
+  aws iam delete-role --role-name $ROLE_NAME
+
+  aws rds delete-db-instance --region $REGION --db-instance-identifier rds-assistant-kb-instance-1
+  aws rds wait db-instance-deleted --region $REGION --db-instance-identifier rds-assistant-kb-instance-1
+  aws rds delete-db-cluster --region $REGION --db-cluster-identifier rds-assistant-kb --skip-final-snapshot
+
+  aws secretsmanager delete-secret --region $REGION --secret-id rds-assistant-kb-bedrock-user
+  aws s3 rm s3://<your-bucket> --recursive
+  aws s3 rb s3://<your-bucket>
+
+  (Ye delete commands hain - data wapas nahi aayega. Sirf project khatam karte waqt chalana.)
+
+====================================================================================
